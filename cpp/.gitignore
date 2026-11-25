@@ -1,0 +1,8 @@
+# 构建产物与本机测试数据
+build/
+sandbox/
+*.user
+*.pdb
+*.ilk
+*.exp
+*.lib

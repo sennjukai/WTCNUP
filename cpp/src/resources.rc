@@ -1,0 +1,41 @@
+#include <windows.h>
+
+#pragma code_page(65001)
+
+#define IDI_APPICON 101
+#define IDR_APPFONT 102
+
+IDI_APPICON ICON "../../assets/app.ico"
+IDR_APPFONT RCDATA "../../assets/loliti.ttf"
+
+1 RT_MANIFEST "app.manifest"
+
+1 VERSIONINFO
+ FILEVERSION 1,2,0,0
+ PRODUCTVERSION 1,2,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "WTCNUP"
+            VALUE "FileDescription", "WTCNUP 汉化 Mod 更新器"
+            VALUE "FileVersion", "1.2.C+"
+            VALUE "InternalName", "WTCNUP"
+            VALUE "OriginalFilename", "WTCNUP.exe"
+            VALUE "ProductName", "WTCNUP 汉化 Mod 更新器"
+            VALUE "ProductVersion", "1.2.C+"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
+
+

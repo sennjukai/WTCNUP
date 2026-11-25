@@ -1,0 +1,19 @@
+# C++ 构建产物
+cpp/build/
+
+# 本地交付产物
+artifacts/
+
+# 用户/IDE
+*.user
+*.suo
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志和临时文件
+*.log
+*.tmp

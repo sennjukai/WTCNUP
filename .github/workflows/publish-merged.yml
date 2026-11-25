@@ -1,0 +1,151 @@
+name: Publish merged community submission
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+
+jobs:
+  dispatch-publish:
+    if: github.event.pull_request.merged == true
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require approval on the reviewed head SHA
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'WTCNUP-Approval-Binding' }
+          $reviews = Invoke-RestMethod "https://api.github.com/repos/$env:REPO/pulls/$env:PR_NUMBER/reviews?per_page=100" -Headers $headers
+          $approved = @($reviews) | Where-Object {
+            $_.state -eq 'APPROVED' -and $_.commit_id -eq $env:HEAD_SHA
+          }
+          if (-not $approved) {
+            throw "no APPROVED review for reviewed head $env:HEAD_SHA"
+          }
+          "Approved review commit: $env:HEAD_SHA" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Locate exact review artifacts and dispatch protected publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'WTCNUP-Auto-Publish' }
+          $all = Invoke-RestMethod "https://api.github.com/repos/$env:REPO/actions/artifacts?per_page=100" -Headers $headers
+          $prefix = "review-package-$($env:HEAD_SHA)-"
+          $pkg = $all.artifacts | Where-Object { $_.name -like "$prefix*" -and -not $_.expired } |
+            Sort-Object created_at -Descending | Select-Object -First 1
+          if (-not $pkg) { throw 'review ZIP artifact missing or expired' }
+          $suffix = $pkg.name.Substring($prefix.Length)
+          $manifestName = "review-manifest-$($env:HEAD_SHA)-$suffix"
+          $manifestArtifact = $all.artifacts | Where-Object { $_.name -eq $manifestName -and -not $_.expired } |
+            Select-Object -First 1
+          if (-not $manifestArtifact) { throw 'review manifest artifact missing or expired' }
+          $tmp = Join-Path $env:RUNNER_TEMP 'auto-review'
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          Invoke-WebRequest "https://api.github.com/repos/$env:REPO/actions/artifacts/$($pkg.id)/zip" -Headers $headers -OutFile (Join-Path $tmp 'pkg.zip')
+          Invoke-WebRequest "https://api.github.com/repos/$env:REPO/actions/artifacts/$($manifestArtifact.id)/zip" -Headers $headers -OutFile (Join-Path $tmp 'manifest.zip')
+          Expand-Archive (Join-Path $tmp 'pkg.zip') -DestinationPath (Join-Path $tmp 'pkg') -Force
+          Expand-Archive (Join-Path $tmp 'manifest.zip') -DestinationPath (Join-Path $tmp 'manifest') -Force
+          $zip = Get-ChildItem (Join-Path $tmp 'pkg') -Recurse -Filter submission.zip | Select-Object -First 1
+          $manifestFile = Get-ChildItem (Join-Path $tmp 'manifest') -Recurse -Filter package-manifest.json | Select-Object -First 1
+          if (-not $zip -or -not $manifestFile) { throw 'artifact content missing' }
+          $manifest = Get-Content $manifestFile.FullName -Raw | ConvertFrom-Json
+          if ($manifest.pull_request_head_sha -ne $env:HEAD_SHA) { throw 'review head mismatch' }
+          if ($manifest.pull_request_base_sha -ne $env:BASE_SHA) { throw 'review base mismatch' }
+          if ($manifest.pull_request_number -ne [int]$env:PR_NUMBER) { throw 'review PR mismatch' }
+          $localZipSha = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($manifest.package_sha256 -ne $localZipSha) { throw 'review ZIP hash mismatch' }
+          if ([long]$manifest.package_size -ne [long]$zip.Length) { throw 'review ZIP size mismatch' }
+          $unpack = Join-Path $tmp 'submission'
+          Expand-Archive $zip.FullName -DestinationPath $unpack -Force
+          $submission = Get-Content (Join-Path $unpack 'submission.json') -Raw | ConvertFrom-Json
+          $uid = $manifest.submission_uid
+          if ($submission.submission_uid -ne $uid) { throw 'review submission uid mismatch' }
+
+          if ($env:MERGE_SHA -notmatch '^[0-9a-f]{40}$') { throw 'invalid merge commit SHA' }
+          $treeResp = Invoke-RestMethod "https://api.github.com/repos/$env:REPO/git/trees/$($env:MERGE_SHA)?recursive=1" -Headers $headers
+          $treeMap = @{}
+          foreach ($entry in @($treeResp.tree)) {
+            if ($entry.type -eq 'blob') { $treeMap[$entry.path] = $entry.sha }
+          }
+          $prefix = "submissions/$uid/"
+          $metaPath = $prefix + 'submission.json'
+          if (-not $treeMap.ContainsKey($metaPath)) { throw 'merged submission.json missing' }
+          function MergedBlob([string]$sha) {
+            $blob = Invoke-RestMethod "https://api.github.com/repos/$env:REPO/git/blobs/$sha" -Headers $headers
+            return [Convert]::FromBase64String(($blob.content -replace '\s',''))
+          }
+          function BytesSha([byte[]]$bytes) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant() }
+            finally { $sha.Dispose() }
+          }
+          $localMeta = Join-Path $unpack 'submission.json'
+          $mergedMeta = MergedBlob $treeMap[$metaPath]
+          $localMetaBytes = [IO.File]::ReadAllBytes($localMeta)
+          if ((BytesSha $localMetaBytes) -ne (BytesSha $mergedMeta)) {
+            throw 'review submission.json differs from merged tree'
+          }
+          foreach ($file in @($submission.files)) {
+            $rel = [string]$file.path
+            if (-not $rel) { throw 'empty declared file path' }
+            $gitPath = $prefix + 'files/' + $rel
+            if (-not $treeMap.ContainsKey($gitPath)) { throw "merged file missing: $rel" }
+            $mergedBytes = MergedBlob $treeMap[$gitPath]
+            $localPath = Join-Path (Join-Path $unpack 'files') $rel
+            if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) { throw "review file missing: $rel" }
+            $localBytes = [IO.File]::ReadAllBytes($localPath)
+            if ($localBytes.Length -ne [long]$file.size) { throw "review file size mismatch: $rel" }
+            $localHash = BytesSha $localBytes
+            $mergedHash = BytesSha $mergedBytes
+            if ($localHash -ne $mergedHash) { throw "review file differs from merged tree: $rel" }
+          }
+          "Merge content bound: $env:MERGE_SHA ($($submission.files.Count) files)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $tag = "community-$uid"
+          $projectId = if ($submission.project_id) { [string]$submission.project_id } else { "wtcnup-$uid" }
+          $body = @{
+            ref = 'main'
+            inputs = @{
+              artifact_id = [string]$pkg.id
+              manifest_artifact_id = [string]$manifestArtifact.id
+              tag = $tag
+              uid = $uid
+              author = $env:PR_AUTHOR
+              pr_number = [string]$env:PR_NUMBER
+              base_sha = $env:BASE_SHA
+              head_sha = $env:HEAD_SHA
+              project_id = $projectId
+              project_name = [string]$submission.project_name
+              translation_version = [string]$submission.translation_version
+              description = [string]$submission.description
+              changelog = [string]$submission.changelog
+              game_version = [string]$submission.game_version
+              channel = [string]$submission.channel
+            }
+          } | ConvertTo-Json -Depth 5 -Compress
+          $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
+          Invoke-RestMethod "https://api.github.com/repos/$env:REPO/actions/workflows/publish-community.yml/dispatches" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes | Out-Null
+          @"
+          ## Merged publish dispatched
+          - PR: #$($env:PR_NUMBER)
+          - submission_uid: $uid
+          - review ZIP artifact: $($pkg.id)
+          - review manifest artifact: $($manifestArtifact.id)
+          - publish tag: $tag
+          "@ | Add-Content $env:GITHUB_STEP_SUMMARY
